@@ -1,0 +1,16 @@
+fastapi 
+uvicorn[standard] 
+jinja2 
+pydantic-settings
+boto3 
+psycopg[binary, pool]
+pypdf 
+python-docx
+httpx 
+langgraph
+pinecone
+
+python-dotenv 
+
+# Agent observability (optional at runtime)
+glassflow-rius>=1.0,<2.0

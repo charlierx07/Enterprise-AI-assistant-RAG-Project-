@@ -1,21 +1,27 @@
 import re
 import uuid
 from pathlib import Path
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import (
+    FastAPI,
+    Depends,
+    HTTPException,
+    Request,
+    UploadFile,
+    File,
+)
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from app.observability import initialize
 from app.demo_context import principal, Principal
-from app.aws import client
+from app.storage import save_file, delete_file
 from app.config import settings
 from app.db import connection, audit
 from app.rag import chat
 from app.guardrails import check_input, classify_input
 from app.memory import history, save_turn, list_messages
-from worker.ingest import process_s3_key
-
+from worker.ingest import process_document
 initialize()
 
 
@@ -26,8 +32,6 @@ templates=Jinja2Templates(directory=BASE/'templates')
 
 
 
-class Upload(BaseModel):
-    filename:str=Field(min_length=1,max_length=180)
 
 class Ask(BaseModel):
     question:str=Field(min_length=3,max_length=2000)
@@ -40,10 +44,16 @@ class Feedback(BaseModel):
 
 
 
-@app.get('/',response_class=HTMLResponse)
-def home(request:Request):
-    return templates.TemplateResponse('index.html',{'request':request,'region':settings().aws_region,
-        'mode':'single-workspace demo'})
+@app.get("/", response_class=HTMLResponse)
+def home(request: Request):
+    return templates.TemplateResponse(
+        "index.html",
+        {
+            "request": request,
+            "region": "Local",
+            "mode": "single-workspace demo",
+        },
+    )
 
 
 
@@ -62,41 +72,183 @@ def ready():
 
 
 
-@app.post('/api/documents/uploads')
-def create_upload(body:Upload,p:Principal=Depends(principal)):
-    suffix=Path(body.filename).suffix.lower()
-    if suffix not in {'.pdf','.docx','.txt','.md'}:
-        raise HTTPException(400,'Allowed types: PDF, DOCX, TXT, MD')
-    doc_id=str(uuid.uuid4())
-    key=f'tenants/{p.tenant}/incoming/{doc_id}/v1{suffix}'
-    with connection() as conn:
-        conn.execute('''INSERT INTO documents(id,tenant_id,title,owner_sub,allowed_groups,s3_key,status,current_version)
-                        VALUES (%s,%s,%s,%s,%s,%s,'pending',1)''',
-                        (doc_id,p.tenant,body.filename,p.subject,["workspace"],key))
-        audit(conn,p.subject,p.tenant,'upload_requested',{'document_id':doc_id})
-    # Browser PUTs to S3; a separate completion request triggers synchronous ingestion.
-    url=client('s3').generate_presigned_url('put_object',Params={'Bucket':settings().s3_bucket,
-        'Key':key,'ContentType':'application/octet-stream'},ExpiresIn=300)
-    return {'document_id':doc_id,'upload_url':url,'headers':{'Content-Type':'application/octet-stream'}}
+
+@app.post("/api/documents/uploads")
+def create_upload(
+    file: UploadFile = File(...),
+    p: Principal = Depends(principal),
+):
+
+    filename = file.filename or ""
+
+    # Remove any directory components.
+    filename = Path(
+        filename.replace("\\", "/")
+    ).name
+
+    if not filename or len(filename) > 180:
+        raise HTTPException(
+            400,
+            "Invalid filename.",
+        )
+
+    suffix = Path(filename).suffix.lower()
+
+    if suffix not in {".pdf", ".docx", ".txt", ".md"}:
+        raise HTTPException(
+            400,
+            "Allowed types: PDF, DOCX, TXT, MD",
+        )
+
+    doc_id = str(uuid.uuid4())
+
+    key = (
+        f"tenants/{p.tenant}/incoming/"
+        f"{doc_id}/v1{suffix}"
+    )
+
+    # Read only up to the configured limit.
+    content = file.file.read(
+        settings().max_upload_bytes + 1
+    )
+
+    if len(content) > settings().max_upload_bytes:
+        raise HTTPException(
+            413,
+            "Upload too large.",
+        )
+
+    # Save the document locally.
+    try:
+        save_file(key, content)
+
+    except ValueError as exc:
+        raise HTTPException(
+            400,
+            str(exc),
+        ) from exc
+
+    except OSError as exc:
+        raise HTTPException(
+            500,
+            "Unable to save document.",
+        ) from exc
+
+    # Register the document in PostgreSQL.
+    try:
+        with connection() as conn:
+
+            conn.execute(
+                """
+                INSERT INTO documents(
+                    id,
+                    tenant_id,
+                    title,
+                    owner_sub,
+                    allowed_groups,
+                    s3_key,
+                    status,
+                    current_version
+                )
+                VALUES (
+                    %s, %s, %s, %s, %s, %s,
+                    'pending', 1
+                )
+                """,
+                (
+                    doc_id,
+                    p.tenant,
+                    filename,
+                    p.subject,
+                    ["workspace"],
+                    key,
+                ),
+            )
+
+            audit(
+                conn,
+                p.subject,
+                p.tenant,
+                "upload_requested",
+                {"document_id": doc_id},
+            )
+
+    except Exception as exc:
+
+        # Attempt cleanup if database registration fails.
+        try:
+            delete_file(key)
+        except OSError:
+            pass
+
+        raise HTTPException(
+            500,
+            "Unable to register document.",
+        ) from exc
+
+    return {
+        "document_id": doc_id,
+        "filename": filename,
+        "status": "pending",
+    }
+
 
 
 
 class CompleteUpload(BaseModel):
     document_id:uuid.UUID
 
-@app.post('/api/documents/complete')
-def complete_upload(body:CompleteUpload,p:Principal=Depends(principal)):
+
+@app.post("/api/documents/complete")
+def complete_upload(
+    body: CompleteUpload,
+    p: Principal = Depends(principal),
+):
+
     with connection() as conn:
-        row=conn.execute("""SELECT s3_key,status FROM documents WHERE id=%s AND tenant_id=%s""",
-                         (body.document_id,p.tenant)).fetchone()
-    if not row: raise HTTPException(404,'Document not found')
-    if row['status']=='ready': return {'status':'ready'}
-    if row['status']=='processing': raise HTTPException(409,'Already processing')
+
+        row = conn.execute(
+            """
+            SELECT s3_key, status
+            FROM documents
+            WHERE id = %s
+            AND tenant_id = %s
+            AND owner_sub = %s
+            """,
+            (
+                body.document_id,
+                p.tenant,
+                p.subject,
+            ),
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(
+            404,
+            "Document not found.",
+        )
+
+    if row["status"] == "ready":
+        return {"status": "ready"}
+
+    if row["status"] == "processing":
+        raise HTTPException(
+            409,
+            "Already processing.",
+        )
+
     try:
-        process_s3_key(row['s3_key'])
+        process_document(row["s3_key"])
+
     except Exception as exc:
-        raise HTTPException(502,'Ingestion failed. Check server logs and document status.') from exc
-    return {'status':'ready'}
+        raise HTTPException(
+            502,
+            "Ingestion failed. Check server logs "
+            "and document status.",
+        ) from exc
+
+    return {"status": "ready"}
+
 
 
 

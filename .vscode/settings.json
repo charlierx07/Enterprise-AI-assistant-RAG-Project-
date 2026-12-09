@@ -10,11 +10,11 @@
             },
             "ssh": "Disabled",
             "previewLimit": 50,
-            "server": "dpg-dbhnqjbbc2fs73eveblg-a.oregon-postgres.render.com",
+            "server": "dpg-dc8o2bnlk1mc73edhv0g-a.oregon-postgres.render.com",
             "port": 5432,
             "driver": "PostgreSQL",
             "name": "Render PostgreSQL",
-            "database": "atlas_ai_xgsw",
+            "database": "atlas_ai_6fjx",
             "username": "atlas_user"
         }
     ]

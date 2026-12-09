@@ -1,69 +1,217 @@
-from app.observability import trace
+
+import hashlib
 import logging
-import time
 from functools import lru_cache
-from pinecone import Pinecone, ServerlessSpec
+
+import chromadb
+
 from app.config import settings
+from app.observability import trace
 
 
 log = logging.getLogger(__name__)
 
 
+# --------------------------------------------------
+# 1. Initialize local ChromaDB
+# --------------------------------------------------
+
 @lru_cache(maxsize=1)
 def index():
-    """Return an initialized Pinecone index. Safe for repeated requests in one process."""
     s = settings()
-    if not s.pinecone_api_key:
-        raise RuntimeError("PINECONE_API_KEY is missing from .env")
-    if not s.pinecone_index_name:
-        raise RuntimeError("PINECONE_INDEX_NAME is missing from .env")
-    pc = Pinecone(api_key=s.pinecone_api_key)
-    name = s.pinecone_index_name
-    # Describe rather than list: avoids listing every index and works for existing indexes.
-    try:
-        info = pc.describe_index(name)
-    except Exception as exc:
-        # Only create on an actual 404; never hide auth/network failures.
-        if getattr(exc, 'status', None) != 404:
-            raise
-        log.info('Creating Pinecone index %s (dimension=%d, metric=cosine)', name, s.embed_dim)
-        try:
-            pc.create_index(name=name, dimension=s.embed_dim, metric='cosine',
-                spec=ServerlessSpec(cloud=s.pinecone_cloud, region=s.pinecone_region))
-        except Exception as create_exc:
-            # Another process may have created the index concurrently.
-            if getattr(create_exc, 'status', None) != 409:
-                raise
-        info = pc.describe_index(name)
-    if int(info.dimension) != s.embed_dim:
-        raise ValueError(f'Pinecone index {name} dimension={info.dimension}, expected {s.embed_dim}. '
-                         'Use a different index name or matching EMBED_DIM.')
-    if str(info.metric).lower() != 'cosine':
-        raise ValueError(f'Pinecone index {name} must use cosine metric, got {info.metric}')
-    deadline = time.monotonic() + s.pinecone_ready_timeout
-    while not pc.describe_index(name).status['ready']:
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f'Pinecone index {name} was not ready within {s.pinecone_ready_timeout}s')
-        time.sleep(3)
-    log.info('Pinecone index %s ready', name)
-    return pc.Index(name)
+
+    client = chromadb.PersistentClient(
+        path=s.chroma_persist_directory
+    )
+
+    log.info(
+        "ChromaDB initialized at %s",
+        s.chroma_persist_directory,
+    )
+
+    return client
+
+
+# --------------------------------------------------
+# 2. Tenant isolation
+# --------------------------------------------------
 
 def namespace(tenant):
-    return 'tenant-' + tenant
+    if not isinstance(tenant, str) or not tenant.strip():
+        raise ValueError("Tenant cannot be empty.")
+
+    tenant_hash = hashlib.sha256(
+        tenant.encode("utf-8")
+    ).hexdigest()[:40]
+
+    return f"tenant-{tenant_hash}"
+
+
+def collection(tenant):
+    return index().get_or_create_collection(
+        name=namespace(tenant),
+        metadata={"hnsw:space": "cosine"},
+        embedding_function=None,
+    )
+
+
+# --------------------------------------------------
+# 3. Access-control metadata
+# --------------------------------------------------
+
+def group_key(group):
+    group_hash = hashlib.sha256(
+        group.encode("utf-8")
+    ).hexdigest()
+
+    return f"acl_group_{group_hash}"
+
+
+def prepare_metadata(metadata):
+    metadata = dict(metadata)
+
+    groups = metadata.pop("allowed_groups", []) or []
+
+    for group in groups:
+        metadata[group_key(group)] = True
+
+    return metadata
+
+
+def validate_vector(vector):
+    expected_dim = settings().local_embed_dim
+
+    if len(vector) != expected_dim:
+        raise ValueError(
+            f"Expected {expected_dim} dimensions, "
+            f"received {len(vector)}."
+        )
+
+
+# --------------------------------------------------
+# 4. Insert or update document vectors
+# --------------------------------------------------
 
 @trace("upsert")
 def upsert(tenant, records):
-    return index().upsert(vectors=records, namespace=namespace(tenant))
+    if not records:
+        return
+
+    ids = []
+    embeddings = []
+    documents = []
+    metadatas = []
+
+    for record in records:
+        vector = record["values"]
+        validate_vector(vector)
+
+        metadata = prepare_metadata(
+            record["metadata"]
+        )
+
+        ids.append(record["id"])
+        embeddings.append(vector)
+        documents.append(metadata.get("text", ""))
+        metadatas.append(metadata)
+
+    collection(tenant).upsert(
+        ids=ids,
+        embeddings=embeddings,
+        documents=documents,
+        metadatas=metadatas,
+    )
+
+    log.info(
+        "Upserted %d vectors for tenant %s",
+        len(ids),
+        tenant,
+    )
+
+
+# --------------------------------------------------
+# 5. Search authorized document chunks
+# --------------------------------------------------
 
 @trace("search")
 def search(tenant, vector, groups, owner, limit=5):
-    acl = {'$or': [{'allowed_groups': {'$in': list(groups)}},
-                   {'owner_sub': {'$eq': owner}}]}
-    result = index().query(vector=vector, top_k=limit, include_metadata=True,
-                           namespace=namespace(tenant), filter=acl)
-    return [{'id': m.id, 'score': m.score, 'metadata': m.metadata or {}}
-            for m in result.matches]
+    validate_vector(vector)
 
+    if limit <= 0:
+        return []
+
+    col = collection(tenant)
+
+    if col.count() == 0:
+        return []
+
+    conditions = []
+
+    if owner:
+        conditions.append(
+            {"owner_sub": {"$eq": owner}}
+        )
+
+    for group in set(groups or []):
+        conditions.append(
+            {group_key(group): {"$eq": True}}
+        )
+
+    # No identity or group permissions: deny access.
+    if not conditions:
+        return []
+
+    acl = (
+        conditions[0]
+        if len(conditions) == 1
+        else {"$or": conditions}
+    )
+
+    result = col.query(
+        query_embeddings=[vector],
+        n_results=min(limit, col.count()),
+        where=acl,
+        include=[
+            "metadatas",
+            "documents",
+            "distances",
+        ],
+    )
+
+    hits = []
+
+    for record_id, metadata, document, distance in zip(
+        result["ids"][0],
+        result["metadatas"][0],
+        result["documents"][0],
+        result["distances"][0],
+    ):
+        metadata = dict(metadata or {})
+        metadata["text"] = document or ""
+
+        # Convert cosine distance into similarity.
+        score = 1.0 - float(distance)
+
+        hits.append({
+            "id": record_id,
+            "score": score,
+            "metadata": metadata,
+        })
+
+    return hits
+
+
+# --------------------------------------------------
+# 6. Delete document vectors
+# --------------------------------------------------
+
+@trace("delete_document")
 def delete_document(tenant, ids):
     if ids:
-        index().delete(ids=ids, namespace=namespace(tenant))
+        collection(tenant).delete(ids=ids)
+
+        log.info(
+            "Deleted %d vectors for tenant %s",
+            len(ids),
+            tenant,
+        )

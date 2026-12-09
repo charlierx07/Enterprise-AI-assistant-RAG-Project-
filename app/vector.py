@@ -67,6 +67,3 @@ def search(tenant, vector, groups, owner, limit=5):
 def delete_document(tenant, ids):
     if ids:
         index().delete(ids=ids, namespace=namespace(tenant))
-
-
-

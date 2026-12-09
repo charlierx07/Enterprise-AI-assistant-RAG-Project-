@@ -3,7 +3,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config=SettingsConfigDict(env_file='.env',extra='ignore')   #load .env credentials
+    model_config=SettingsConfigDict(env_file='.env',extra='ignore')
     aws_region:str='us-east-1'
     aws_access_key_id:str=''
     aws_secret_access_key:str=''
@@ -25,4 +25,4 @@ class Settings(BaseSettings):
 
 @lru_cache
 def settings() -> Settings:
-    return Settings() 
+    return Settings()
